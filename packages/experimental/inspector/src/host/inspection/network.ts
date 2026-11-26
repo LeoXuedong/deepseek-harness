@@ -36,6 +36,15 @@ export interface FetchObserver {
 }
 
 /**
+ * Observer returned when global fetch exists but cannot be wrapped safely.
+ * Fetch stays untouched and the inspector keeps running; it simply reports
+ * no fetch observations instead of aborting plugin startup.
+ */
+const unobservableFetchObserver: FetchObserver = {
+  stop(): Promise<void> { return Promise.resolve() },
+}
+
+/**
  * Install full fetch capture for every later call through `globalThis.fetch`.
  * @param publisher - Host source that receives fetch lifecycle records.
  * @param options - Per-body capture limits.
@@ -46,10 +55,28 @@ export function installFetchObserver(
   options: FetchCaptureOptions,
 ): FetchObserver {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch')
-  const original = globalThis.fetch
+
+  // Read the implementation through the descriptor instead of `globalThis.fetch`.
+  // A data descriptor holds the function directly; an accessor descriptor (Node's
+  // lazy global fetch) is invoked exactly once with an explicit receiver. We never
+  // re-read the property here, so the getter cannot run a second time by accident.
+  let original: unknown
+  if (descriptor === undefined) {
+    // No own descriptor: fetch is inherited, so read it through the prototype chain.
+    original = globalThis.fetch
+  } else if ('value' in descriptor) {
+    original = descriptor.value
+  } else {
+    if (typeof descriptor.get !== 'function') return unobservableFetchObserver
+    original = Reflect.apply(descriptor.get, globalThis, [])
+  }
   if (typeof original !== 'function') throw new Error('inspector: globalThis.fetch is unavailable')
-  if (descriptor !== undefined && !('value' in descriptor)) {
-    throw new Error('inspector: globalThis.fetch is an accessor and cannot be observed safely')
+
+  // Wrapping replaces the property with a data descriptor. If it cannot be
+  // redefined (non-configurable), degrade to an unobservable observer rather
+  // than throwing and aborting the whole inspector plugin.
+  if (descriptor !== undefined && descriptor.configurable !== true) {
+    return unobservableFetchObserver
   }
 
   const controller = new AbortController()
@@ -150,9 +177,16 @@ export function installFetchObserver(
 
   Object.defineProperty(observedFetch, 'name', { value: original.name, configurable: true })
   Object.defineProperty(observedFetch, 'length', { value: original.length, configurable: true })
-  Object.defineProperty(globalThis, 'fetch', descriptor === undefined
-    ? { value: observedFetch, writable: true, configurable: true }
-    : { ...descriptor, value: observedFetch })
+  // Replace with a plain data descriptor. Spreading an accessor descriptor and
+  // adding `value` would throw `Invalid property descriptor`; a data descriptor
+  // is valid for every wrap case and keeps the property writable/configurable
+  // so `stop()` can restore the original descriptor below.
+  Object.defineProperty(globalThis, 'fetch', {
+    value: observedFetch,
+    writable: true,
+    enumerable: descriptor?.enumerable ?? true,
+    configurable: true,
+  })
 
   let stopped: Promise<void> | undefined
   return {
