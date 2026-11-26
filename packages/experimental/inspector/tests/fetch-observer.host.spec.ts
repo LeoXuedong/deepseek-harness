@@ -265,17 +265,52 @@ describe('full fetch observer', () => {
     })).toThrow('globalThis.fetch is unavailable')
   })
 
-  it('rejects an accessor fetch property', () => {
-    const nativeFetch = globalThis.fetch
+  it('observes an accessor fetch property through its descriptor, invoking the getter once', async () => {
+    const records: InspectorRecordInput[] = []
+    const native = vi.fn(async (request: Request) => new Response(`ok:${new URL(request.url).pathname}`))
+    const accessorDescriptor: PropertyDescriptor = {
+      configurable: true,
+      enumerable: false,
+      get: vi.fn(() => native),
+      set: () => { throw new Error('fetch setter must not be used by the observer') },
+    }
+    Object.defineProperty(globalThis, 'fetch', accessorDescriptor)
+
+    observer = installFetchObserver({
+      publish(topic: string, payload: InspectorJsonValue, monotonicMs = performance.now()) {
+        records.push({ topic, payload, monotonicMs })
+      },
+    }, { maxRequestBodyBytes: 1_024, maxResponseBodyBytes: 1_024, maxChunkBytes: 4 })
+
+    expect(accessorDescriptor.get).toHaveBeenCalledTimes(1)
+    const wrapped = Object.getOwnPropertyDescriptor(globalThis, 'fetch')!
+    expect('value' in wrapped).toBe(true)
+    expect(wrapped.configurable).toBe(true)
+    expect(wrapped.enumerable).toBe(false)
+
+    const response = await fetch('https://example.test/accessor')
+    expect(await response.text()).toBe('ok:/accessor')
+    await vi.waitFor(() => { expect(records.some(record => record.topic === 'fetch/end')).toBe(true) })
+    expect(payload(records, 'fetch/start')).toMatchObject({ url: 'https://example.test/accessor' })
+    expect(decodeChunks(records, 'fetch/response-body-chunk')).toBe('ok:/accessor')
+
+    await observer.stop()
+    expect(Object.getOwnPropertyDescriptor(globalThis, 'fetch')!.get).toBe(accessorDescriptor.get)
+  })
+
+  it('degrades to an unobservable fetch when an accessor has no readable getter', async () => {
     Object.defineProperty(globalThis, 'fetch', {
       configurable: true,
-      get: () => nativeFetch,
+      set: () => undefined,
     })
-    expect(() => installFetchObserver({ publish: vi.fn() }, {
+    const publisher = { publish: vi.fn() }
+    observer = installFetchObserver(publisher, {
       maxRequestBodyBytes: 1,
       maxResponseBodyBytes: 1,
       maxChunkBytes: 1,
-    })).toThrow('globalThis.fetch is an accessor')
+    })
+    await expect(observer.stop()).resolves.toBeUndefined()
+    expect(publisher.publish).not.toHaveBeenCalled()
   })
 
   it('contains publisher failures from asynchronous body completion', async () => {
